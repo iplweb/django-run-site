@@ -213,13 +213,13 @@ def my_hook(ctx):
 
 ## Why does the browser open a tab I didn't expect?
 
-If `django-dev-helpers` is installed, it independently opens an autologin
-URL alongside the homepage that the orchestrator opens. To suppress
-either:
+If `django-dev-helpers` is installed, it opens an autologin URL alongside
+the homepage that the orchestrator opens. To suppress:
 
-- Homepage: `--no-browser` on the CLI.
-- Autologin: `DJANGO_DEV_HELPERS["browser_open"]["enabled"] = False` in
-  `settings.py`.
+- Both tabs: `--no-browser` on the CLI (run-site also tells dev-helpers to
+  stay quiet via `DEV_HELPERS_BROWSER_OPENED=1`).
+- Only the autologin tab: `DJANGO_DEV_HELPERS["browser_open"]["enabled"] =
+  False` in `settings.py`.
 
 ## Restarts keep piling up new browser tabs
 
