@@ -25,6 +25,11 @@ from dataclasses import dataclass
 from run_site.config import RunSiteConfig
 
 REDACT_VALUE = "<redacted>"
+
+#: Sentinel django-dev-helpers checks before opening its autologin tab
+#: (``apps.ready()``). Set to ``"1"`` it means "a browser was already handled"
+#: and dev-helpers stays quiet.
+DEV_HELPERS_BROWSER_SENTINEL = "DEV_HELPERS_BROWSER_OPENED"
 SECRET_RE = re.compile(r"(?i).*(TOKEN|PASSWORD|SECRET|API_KEY).*")
 
 # Default env-var names used when the project's ``[env]`` table does not
@@ -296,3 +301,14 @@ def format_env_for_print(
         out_value = REDACT_VALUE if (redact and SECRET_RE.match(key)) else value
         lines.append(f"{key}={out_value}")
     return "\n".join(lines)
+
+
+def suppress_dev_helpers_browser(env: dict[str, str]) -> None:
+    """Stop django-dev-helpers from opening its own autologin tab.
+
+    run-site owns the browser decision (``--browser`` / ``--no-browser``,
+    ``[django].open_browser``, headless detection). Without this, a "no
+    browser" decision silenced only run-site's homepage tab while
+    dev-helpers still opened the autologin URL from the runserver process.
+    """
+    env[DEV_HELPERS_BROWSER_SENTINEL] = "1"

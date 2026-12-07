@@ -508,3 +508,13 @@ def test_allowed_hosts_disabled_when_mapping_set_to_null(tmp_path: Path) -> None
     )
     assert "DJANGO_ALLOWED_HOSTS" not in env
     assert env["DEV_HELPERS_ALLOWED_HOSTS"].endswith("box.local")
+
+
+def test_suppress_dev_helpers_browser_sets_sentinel() -> None:
+    """dev-helpers skips its autologin tab when this sentinel is "1"."""
+    from run_site.env import DEV_HELPERS_BROWSER_SENTINEL, suppress_dev_helpers_browser
+
+    env: dict[str, str] = {}
+    suppress_dev_helpers_browser(env)
+    assert env == {DEV_HELPERS_BROWSER_SENTINEL: "1"}
+    assert DEV_HELPERS_BROWSER_SENTINEL == "DEV_HELPERS_BROWSER_OPENED"

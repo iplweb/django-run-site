@@ -50,6 +50,7 @@ from run_site.env import (
     build_subprocess_env,
     format_env_for_print,
     generate_autologin_token,
+    suppress_dev_helpers_browser,
 )
 from run_site.env_file import build_env_file_info, remove_env_file, write_env_file
 from run_site.errors import RunSiteError
@@ -909,6 +910,10 @@ def _execute_run(
             signal=headless_signal,
             homepage=homepage_url,
         )
+        if not should_open_browser:
+            # "No browser" means no tab at all — also not dev-helpers' autologin
+            # tab, which the runserver process would otherwise open by itself.
+            suppress_dev_helpers_browser(env_for_runserver)
         banner = render_banner(
             config=config,
             info=BannerInfo(

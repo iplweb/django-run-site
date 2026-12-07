@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`--no-browser` now means no browser at all.** It used to suppress only
+  run-site's homepage tab; django-dev-helpers still opened its autologin tab
+  from the runserver process. Whenever run-site decides not to open a browser
+  (`--no-browser`, `[django].open_browser = false`, headless session), it now
+  exports `DEV_HELPERS_BROWSER_OPENED=1` to runserver, which dev-helpers
+  already honours.
+
 ## [0.22.0] — 2026-11-05
 
 ### Changed
