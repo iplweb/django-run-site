@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] — 2026-12-07
+
 ### Fixed
 
 - **`--no-browser` now means no browser at all.** It used to suppress only
