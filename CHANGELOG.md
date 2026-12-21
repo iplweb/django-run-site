@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The Celery worker reloads on code changes.** runserver reloads itself,
+  the worker did not, so background jobs kept running old code after an edit.
+  run-site now polls the project's `*.py` files (skipping `.git`, `.venv`,
+  virtualenvs, `node_modules`, `__pycache__` and static/build output) and,
+  once a burst of changes settles, restarts the worker and beat: SIGTERM, up
+  to 10 s for the warm shutdown, then SIGKILL, then the same command again.
+  On by default; turn it off with `[celery].reload = false` or
+  `--no-celery-reload` (`--celery-reload` forces it on).
+
+### Fixed
+
+- **A Celery process that exits no longer tears down the whole stack.** Any
+  managed process exiting used to end the session, so killing the worker by
+  hand to restart it also stopped runserver and removed the PostgreSQL/Redis
+  containers, volumes included — a restored database was lost. The worker and
+  beat are now supervised: they are restarted after a short backoff (1 s,
+  doubling up to 30 s) while web and the database stay up. After 5 exits in a
+  row within 10 s of starting, run-site gives up on that process with a clear
+  message and keeps the rest running. The web process still ends the session
+  when it exits.
+
 ## [0.22.1] — 2026-12-07
 
 ### Fixed

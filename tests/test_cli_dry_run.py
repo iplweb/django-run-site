@@ -386,6 +386,105 @@ def test_rerun_migrate_streams_output_and_reports_failure(
     assert unexpected not in output
 
 
+@pytest.mark.parametrize(
+    ("reload", "cli", "expected"),
+    [
+        (True, None, True),  # default: on
+        (False, None, False),  # [celery].reload = false
+        (False, True, True),  # --celery-reload beats config
+        (True, False, False),  # --no-celery-reload beats config
+    ],
+)
+def test_celery_reload_active_precedence(minimal_config, reload, cli, expected) -> None:
+    import argparse
+
+    from run_site.cli import _celery_reload_active
+
+    cfg = replace(minimal_config, celery=replace(minimal_config.celery, reload=reload))
+    opts = argparse.Namespace(celery_reload=cli)
+    assert _celery_reload_active(cfg, opts) is expected
+
+
+def test_celery_reload_flag_parses() -> None:
+    from run_site.cli import _build_full_parser
+
+    parser = _build_full_parser(hooks=(), extra_processes=(), program="run-site")
+    assert parser.parse_args([]).celery_reload is None
+    assert parser.parse_args(["--celery-reload"]).celery_reload is True
+    assert parser.parse_args(["--no-celery-reload"]).celery_reload is False
+
+
+def test_celery_status_label_mentions_reload(minimal_config) -> None:
+    import argparse
+
+    from run_site.cli import _celery_status_label
+
+    cfg = replace(
+        minimal_config,
+        celery=replace(minimal_config.celery, enabled=True, app="demo.celery"),
+    )
+    on = argparse.Namespace(with_celery=None, with_beat=None, celery_reload=None)
+    off = argparse.Namespace(with_celery=None, with_beat=None, celery_reload=False)
+    assert "reloads on *.py changes" in _celery_status_label(cfg, on)
+    assert "reloads" not in _celery_status_label(cfg, off)
+
+
+def test_restart_celery_restarts_every_celery_process() -> None:
+    from unittest.mock import MagicMock
+
+    from run_site.cli import _restart_celery
+    from run_site.log_multiplexer import captured_multiplexer
+
+    group = MagicMock()
+    worker, beat = object(), object()
+    with captured_multiplexer() as (mux, buf):
+        _restart_celery(
+            ["app/tasks.py", "app/models.py", "a.py", "b.py"],
+            proc_group=group,
+            procs=[worker, beat],
+            mux=mux,
+        )
+    assert [c.args for c in group.restart.call_args_list] == [(worker,), (beat,)]
+    assert (
+        "code changed (app/tasks.py, app/models.py, a.py (+1 more)) — restarting the worker"
+        in buf.getvalue()
+    )
+
+
+def test_source_change_triggers_celery_restart(tmp_path: Path) -> None:
+    """Wiring as in ``run``: SourceWatcher → _restart_celery → group.restart."""
+
+    import threading
+    from unittest.mock import MagicMock
+
+    from run_site.cli import _restart_celery
+    from run_site.log_multiplexer import captured_multiplexer
+    from run_site.migration_watcher import SourceWatcher
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "tasks.py").write_text("x = 1\n")
+    restarted = threading.Event()
+    group = MagicMock()
+    group.restart.side_effect = lambda proc: restarted.set()
+    worker = object()
+    with captured_multiplexer() as (mux, _buf):
+        watcher = SourceWatcher(
+            tmp_path,
+            on_change=lambda changed: _restart_celery(
+                changed, proc_group=group, procs=[worker], mux=mux
+            ),
+            interval=0.05,
+            settle=0.05,
+        )
+        watcher.start()
+        try:
+            (tmp_path / "app" / "tasks.py").write_text("x = 2  # changed\n")
+            assert restarted.wait(timeout=3.0)
+        finally:
+            watcher.stop(timeout=2)
+    group.restart.assert_called_once_with(worker)
+
+
 def test_force_reset_threads_into_resolve_git_source(tmp_path: Path, monkeypatch, capsys) -> None:
     """End-to-end: invoking ``run-site run --from-git ... --force-reset``
     must call ``resolve_git_source(force_reset=True)``."""

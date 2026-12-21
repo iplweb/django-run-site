@@ -468,10 +468,20 @@ worker_extra_args = []
 with_beat = false
 beat_log_level = "info"
 beat_extra_args = []
+reload = true          # restart worker/beat when project *.py files change
 ```
 
 `worker_pool = "solo"` is the safest default on macOS — `prefork` regularly
 breaks with `psycopg`/`numpy`/`lxml` due to fork issues.
+
+`reload` (default `true`) restarts the worker — and beat, when enabled — once
+project `*.py` files change, since Celery has no autoreloader of its own.
+Override per run with `--no-celery-reload` / `--celery-reload`. See
+[local processes](local-processes.md#reload-on-code-changes) for what is
+watched and how the restart works.
+
+The Celery processes are supervised: if one exits on its own, it is restarted
+instead of ending the session (the web process and the containers stay up).
 
 ## `[[extra_processes]]`
 

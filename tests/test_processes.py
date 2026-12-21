@@ -19,6 +19,7 @@ import pytest
 from run_site.log_multiplexer import LogMultiplexer
 from run_site.processes import (
     ProcessGroup,
+    RestartPolicy,
     TemplateContext,
     find_free_port,
     run_oneshot,
@@ -303,6 +304,183 @@ def test_terminate_all_returns_even_if_every_kill_fails(
     if proc.popen is not None:
         with contextlib.suppress(ProcessLookupError):
             real_kill(proc.popen.pid, signal.SIGKILL)
+
+
+# --- Supervised processes (Celery worker) -----------------------------------
+
+# Exits straight away — a worker crashing on import.
+_CRASHER = "import sys; print('up', flush=True); sys.exit(3)"
+
+# Fast policy so crash-loop tests finish in well under a second.
+_FAST = RestartPolicy(backoff=0.05, max_backoff=0.1, quick_exit_seconds=5.0, max_quick_exits=3)
+
+
+def _spawn_supervised(
+    pg: ProcessGroup, src: str, name: str = "celery", policy: RestartPolicy = _FAST
+):
+    return pg.spawn(
+        name=name,
+        argv=[sys.executable, "-c", src],
+        cwd=Path("/tmp"),
+        env={},
+        color="green",
+        restart=policy,
+    )
+
+
+def _wait_for(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def _wait_any_in_thread(pg: ProcessGroup) -> threading.Event:
+    returned = threading.Event()
+
+    def waiter() -> None:
+        pg.wait_any()
+        returned.set()
+
+    threading.Thread(target=waiter, daemon=True).start()
+    return returned
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+def test_killed_supervised_worker_is_restarted_and_stack_stays_up(
+    proc_group: ProcessGroup,
+) -> None:
+    """A Celery worker killed by hand (SIGTERM) must be restarted — and must
+    NOT wake wait_any(), which is what tears down web + the containers."""
+
+    _spawn(proc_group, _SLEEPER, name="web")
+    worker = _spawn_supervised(proc_group, _SLEEPER)
+    returned = _wait_any_in_thread(proc_group)
+    assert worker.popen is not None
+    first_pid = worker.popen.pid
+    time.sleep(0.2)
+
+    os.killpg(os.getpgid(first_pid), signal.SIGTERM)
+
+    assert _wait_for(lambda: worker.restarts == 1 and worker.is_running())
+    assert worker.popen.pid != first_pid
+    assert not returned.wait(timeout=0.3)  # the session keeps running
+    assert proc_group.all()[0].is_running()  # web untouched
+
+
+@pytest.mark.integration
+def test_crash_looping_worker_gives_up_without_tearing_down(
+    proc_group: ProcessGroup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After max_quick_exits quick exits in a row, supervision stops trying —
+    with a clear message — but the session (web, database) stays up."""
+
+    mux_out: list[str] = []
+    monkeypatch.setattr(proc_group._mux, "write", lambda name, color, msg: mux_out.append(msg))
+    _spawn(proc_group, _SLEEPER, name="web")
+    worker = _spawn_supervised(proc_group, _CRASHER)
+    returned = _wait_any_in_thread(proc_group)
+
+    assert worker.exited.wait(timeout=5.0)
+    assert worker.gave_up is True
+    assert worker.restarts == _FAST.max_quick_exits - 1
+    assert worker.returncode == 3
+    assert not returned.wait(timeout=0.3)
+    assert proc_group.all()[0].is_running()
+    assert any("giving up" in line and "keep running" in line for line in mux_out)
+
+
+@pytest.mark.integration
+def test_restart_replaces_child_with_same_command(proc_group: ProcessGroup) -> None:
+    """restart() (the code-reload path) stops the running child and starts a
+    new one with the same argv/env; the session is not woken."""
+
+    worker = _spawn_supervised(proc_group, _SLEEPER)
+    returned = _wait_any_in_thread(proc_group)
+    assert worker.popen is not None
+    first_pid = worker.popen.pid
+    argv = worker.popen.args
+    time.sleep(0.2)
+
+    proc_group.restart(worker)
+
+    assert _wait_for(lambda: worker.restarts == 1 and worker.is_running())
+    assert worker.popen.pid != first_pid
+    assert worker.popen.args == argv
+    assert not returned.is_set()
+
+
+@pytest.mark.integration
+def test_restart_kills_child_that_ignores_sigterm(proc_group: ProcessGroup) -> None:
+    proc_group.RESTART_GRACE_SECONDS = 0.3
+    proc_group.GRACE_SECONDS = 0.3  # the restarted child is stubborn too (teardown)
+    worker = _spawn_supervised(proc_group, _STUBBORN)
+    assert worker.popen is not None
+    first_pid = worker.popen.pid
+    time.sleep(0.4)  # let it install its SIGTERM ignore handler
+
+    start = time.monotonic()
+    proc_group.restart(worker)
+    assert time.monotonic() - start < 5.0
+
+    assert _wait_for(lambda: worker.restarts == 1 and worker.is_running())
+    assert worker.popen.pid != first_pid
+
+
+@pytest.mark.integration
+def test_restart_revives_a_worker_that_gave_up(proc_group: ProcessGroup) -> None:
+    """Saving a fix (code reload) should bring back a crash-looped worker."""
+
+    worker = _spawn_supervised(proc_group, _CRASHER)
+    assert worker.exited.wait(timeout=5.0)
+    assert worker.gave_up
+
+    worker.argv = (sys.executable, "-c", _SLEEPER)  # "the code is fixed now"
+    proc_group.restart(worker)
+
+    assert _wait_for(worker.is_running)
+    assert worker.gave_up is False
+    assert not worker.exited.is_set()
+
+
+@pytest.mark.integration
+def test_terminate_all_stops_supervised_worker_during_backoff(proc_group: ProcessGroup) -> None:
+    """Shutdown while a worker sleeps out a long restart backoff must return
+    promptly and never start a new child."""
+
+    slow = RestartPolicy(backoff=30.0, max_backoff=30.0, max_quick_exits=10)
+    worker = _spawn_supervised(proc_group, _CRASHER, policy=slow)
+    assert worker.child_exited.wait(timeout=5.0)
+    time.sleep(0.1)  # now in the 30s backoff
+
+    start = time.monotonic()
+    proc_group.terminate_all()
+    assert time.monotonic() - start < 5.0
+    assert worker.exited.is_set()
+    assert worker.restarts == 0
+    assert not worker.is_running()
+
+
+@pytest.mark.integration
+def test_terminate_all_stops_a_running_supervised_worker(proc_group: ProcessGroup) -> None:
+    worker = _spawn_supervised(proc_group, _SLEEPER)
+    time.sleep(0.2)
+
+    proc_group.terminate_all()
+
+    assert worker.exited.is_set()
+    assert worker.restarts == 0  # the shutdown SIGTERM is not "a crash"
+    assert not worker.is_running()
+
+
+@pytest.mark.integration
+def test_restart_rejects_unsupervised_process(proc_group: ProcessGroup) -> None:
+    _spawn(proc_group, _SLEEPER)
+    with pytest.raises(ValueError, match="not a supervised"):
+        proc_group.restart(proc_group.all()[0])
 
 
 class _OkHandler(http.server.BaseHTTPRequestHandler):

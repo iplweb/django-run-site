@@ -37,6 +37,7 @@ worker_pool = "solo"          # safe default on macOS (fork issues)
 worker_log_level = "info"
 with_beat = false
 beat_log_level = "info"
+reload = true                 # restart worker/beat when project *.py files change
 
 [env]
 # Pass DATABASE_URL to settings.py so dj-database-url can parse it.

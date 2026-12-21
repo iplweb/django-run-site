@@ -76,6 +76,7 @@ enabled = true
 worker_pool = "solo"
 worker_log_level = "info"
 with_beat = false
+reload = true
 
 # Build frontend assets before starting containers — fail-fast if make is
 # missing or the recipe errors.

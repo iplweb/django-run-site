@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from run_site.migration_watcher import MigrationWatcher, changed_paths, snapshot_migrations
+from run_site.migration_watcher import (
+    MigrationWatcher,
+    SourceWatcher,
+    changed_paths,
+    snapshot_migrations,
+    snapshot_python_sources,
+)
 
 
 def _write(path: Path, content: str = "") -> Path:
@@ -140,3 +146,55 @@ def test_watcher_survives_a_failing_callback(
 
 def test_stop_before_start_is_a_no_op(project: Path) -> None:
     MigrationWatcher(project, _Recorder()).stop(timeout=1)
+
+
+def test_source_snapshot_covers_project_python_but_skips_noise(tmp_path: Path) -> None:
+    _write(tmp_path / "app" / "tasks.py")
+    _write(tmp_path / "app" / "migrations" / "0001_initial.py")
+    _write(tmp_path / "settings.py")
+    _write(tmp_path / "app" / "templates" / "x.html")
+    _write(tmp_path / ".venv" / "lib" / "mod.py")
+    _write(tmp_path / ".git" / "hooks" / "x.py")
+    _write(tmp_path / "venv" / "pyvenv.cfg")
+    _write(tmp_path / "venv" / "lib" / "mod.py")
+    _write(tmp_path / "node_modules" / "pkg" / "x.py")
+    _write(tmp_path / "app" / "__pycache__" / "tasks.py")
+    _write(tmp_path / "static" / "x.py")
+    _write(tmp_path / "staticroot" / "x.py")
+    _write(tmp_path / "build" / "lib" / "app" / "tasks.py")
+
+    assert sorted(snapshot_python_sources(tmp_path)) == [
+        "app/migrations/0001_initial.py",
+        "app/tasks.py",
+        "settings.py",
+    ]
+
+
+def test_source_watcher_fires_on_any_project_python_change(project: Path) -> None:
+    recorder = _Recorder()
+    watcher = SourceWatcher(project, recorder, interval=0.05, settle=0.1)
+    watcher.start()
+    try:
+        _write(project / "app" / "models.py", "class Changed: ...\n")
+        _write(project / "app" / "tasks.py", "def task(): ...\n")
+        assert recorder.wait(1)
+        time.sleep(0.3)
+    finally:
+        watcher.stop(timeout=2)
+
+    assert recorder.calls == [["app/models.py", "app/tasks.py"]]
+
+
+def test_source_watcher_ignores_non_python_and_venv_changes(project: Path) -> None:
+    recorder = _Recorder()
+    watcher = SourceWatcher(project, recorder, interval=0.05, settle=0.05)
+    watcher.start()
+    try:
+        _write(project / "app" / "templates" / "x.html", "<p>")
+        _write(project / ".venv" / "lib" / "dep.py", "x = 1\n")
+        _write(project / "node_modules" / "x.py", "x = 1\n")
+        time.sleep(0.4)
+    finally:
+        watcher.stop(timeout=2)
+
+    assert recorder.calls == []
