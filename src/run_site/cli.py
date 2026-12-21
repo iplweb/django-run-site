@@ -57,9 +57,11 @@ from run_site.errors import RunSiteError
 from run_site.hooks import build_hook_context, run_hooks
 from run_site.host_discovery import discover_lan_hosts
 from run_site.log_multiplexer import LogMultiplexer
-from run_site.migration_watcher import MigrationWatcher
+from run_site.migration_watcher import MigrationWatcher, SourceWatcher
 from run_site.processes import (
+    ManagedProcess,
     ProcessGroup,
+    RestartPolicy,
     TemplateContext,
     docker_logs_follow,
     find_free_port,
@@ -342,6 +344,16 @@ def _build_full_parser(
     cel.add_argument("--no-celery", dest="with_celery", action="store_false")
     cel.add_argument("--with-celery-beat", dest="with_beat", action="store_true", default=None)
     cel.add_argument("--no-celery-beat", dest="with_beat", action="store_false")
+    cel.add_argument(
+        "--celery-reload",
+        dest="celery_reload",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Restart the Celery worker (and beat) when project *.py files change. "
+            "Overrides [celery].reload (default on)."
+        ),
+    )
 
     # Banner display — sticky/non-sticky. Default (None) defers to
     # [banner].sticky in config, which itself defaults to "auto".
@@ -623,6 +635,7 @@ def _execute_run(
 
     proc_group = ProcessGroup(mux)
     migration_watcher: MigrationWatcher | None = None
+    celery_watcher: SourceWatcher | None = None
 
     try:
         endpoints = ContainerEndpoints(
@@ -970,44 +983,70 @@ def _execute_run(
             if _celery_active(config, opts):
                 if config.celery.app is None:
                     raise RunSiteError("Celery is requested but [celery].app is not set in config")
-                proc_group.spawn(
-                    name="celery",
-                    argv=(
-                        *python,
-                        "-m",
-                        "celery",
-                        "-A",
-                        config.celery.app,
-                        "worker",
-                        f"--pool={config.celery.worker_pool}",
-                        "-l",
-                        config.celery.worker_log_level,
-                        *config.celery.worker_extra_args,
-                    ),
-                    cwd=config.project_root,
-                    env=env_for_subprocess,
-                    color="green",
-                )
-                with_beat = (
-                    opts.with_beat if opts.with_beat is not None else config.celery.with_beat
-                )
-                if with_beat:
+                # Baseline the sources before the worker starts importing
+                # them, so an edit made while it boots still triggers a reload.
+                celery_procs: list[ManagedProcess] = []
+                if _celery_reload_active(config, opts):
+                    celery_watcher = SourceWatcher(
+                        config.project_root,
+                        on_change=lambda changed: _restart_celery(
+                            changed, proc_group=proc_group, procs=celery_procs, mux=mux
+                        ),
+                    )
+                # Supervised: a worker that exits (crash, OOM, a manual
+                # `kill`) is restarted instead of tearing the stack down.
+                celery_procs.append(
                     proc_group.spawn(
-                        name="celery-beat",
+                        name="celery",
                         argv=(
                             *python,
                             "-m",
                             "celery",
                             "-A",
                             config.celery.app,
-                            "beat",
+                            "worker",
+                            f"--pool={config.celery.worker_pool}",
                             "-l",
-                            config.celery.beat_log_level,
-                            *config.celery.beat_extra_args,
+                            config.celery.worker_log_level,
+                            *config.celery.worker_extra_args,
                         ),
                         cwd=config.project_root,
                         env=env_for_subprocess,
-                        color="magenta",
+                        color="green",
+                        restart=RestartPolicy(),
+                    )
+                )
+                with_beat = (
+                    opts.with_beat if opts.with_beat is not None else config.celery.with_beat
+                )
+                if with_beat:
+                    celery_procs.append(
+                        proc_group.spawn(
+                            name="celery-beat",
+                            argv=(
+                                *python,
+                                "-m",
+                                "celery",
+                                "-A",
+                                config.celery.app,
+                                "beat",
+                                "-l",
+                                config.celery.beat_log_level,
+                                *config.celery.beat_extra_args,
+                            ),
+                            cwd=config.project_root,
+                            env=env_for_subprocess,
+                            color="magenta",
+                            restart=RestartPolicy(),
+                        )
+                    )
+                if celery_watcher is not None:
+                    celery_watcher.start()
+                    mux.write(
+                        "celery",
+                        "green",
+                        "[celery] watching *.py — the worker restarts when code changes "
+                        "(--no-celery-reload to disable)",
                     )
 
             # Extra processes.
@@ -1082,6 +1121,7 @@ def _execute_run(
         return _shutdown(
             proc_group=proc_group,
             migration_watcher=migration_watcher,
+            celery_watcher=celery_watcher,
             containers=containers,
             sqlite_state=sqlite_state,
             opts=opts,
@@ -1094,6 +1134,7 @@ def _execute_run(
             mux=mux,
         )
     except Exception:
+        _stop_migration_watcher(celery_watcher)
         _stop_migration_watcher(migration_watcher)
         proc_group.terminate_all()
         with _suppress():
@@ -1116,6 +1157,7 @@ def _shutdown(
     proc_group: ProcessGroup,
     migration_watcher: MigrationWatcher | None,
     containers: RunSiteContainers,
+    celery_watcher: SourceWatcher | None = None,
     sqlite_state: SqliteState | None,
     opts: argparse.Namespace,
     python: tuple[str, ...],
@@ -1126,6 +1168,7 @@ def _shutdown(
     env,
     mux: LogMultiplexer,
 ) -> int:
+    _stop_migration_watcher(celery_watcher)
     _stop_migration_watcher(migration_watcher)
     proc_group.terminate_all()
     with _suppress():
@@ -1525,6 +1568,34 @@ def _celery_active(config: RunSiteConfig, opts: argparse.Namespace) -> bool:
     return config.celery.enabled
 
 
+def _celery_reload_active(config: RunSiteConfig, opts: argparse.Namespace) -> bool:
+    """Whether to restart Celery on ``*.py`` changes: ``--[no-]celery-reload``
+    wins over ``[celery].reload`` (default on)."""
+
+    cli = getattr(opts, "celery_reload", None)
+    if cli is not None:
+        return bool(cli)
+    return config.celery.reload
+
+
+def _restart_celery(
+    changed: list[str],
+    *,
+    proc_group: ProcessGroup,
+    procs: list[ManagedProcess],
+    mux: LogMultiplexer,
+) -> None:
+    """:class:`SourceWatcher` callback: restart the Celery processes so they
+    pick up the changed code."""
+
+    shown = ", ".join(changed[:3])
+    if len(changed) > 3:
+        shown += f" (+{len(changed) - 3} more)"
+    mux.write("celery", "green", f"[celery] code changed ({shown}) — restarting the worker")
+    for proc in procs:
+        proc_group.restart(proc)
+
+
 def _celery_status_label(config: RunSiteConfig, opts: argparse.Namespace) -> str:
     if not _celery_active(config, opts):
         return "disabled"
@@ -1532,6 +1603,8 @@ def _celery_status_label(config: RunSiteConfig, opts: argparse.Namespace) -> str
     with_beat = opts.with_beat if opts.with_beat is not None else config.celery.with_beat
     if with_beat:
         parts.append("+ beat")
+    if _celery_reload_active(config, opts):
+        parts.append("(reloads on *.py changes)")
     return " ".join(parts)
 
 

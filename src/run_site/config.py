@@ -165,6 +165,9 @@ class CeleryConfig:
     with_beat: bool = False
     beat_log_level: str = "info"
     beat_extra_args: tuple[str, ...] = ()
+    # Restart the worker (and beat) when project ``*.py`` files change —
+    # Celery has no autoreloader of its own, unlike runserver.
+    reload: bool = True
 
 
 @dataclass(frozen=True)
@@ -697,6 +700,7 @@ def _build_celery(raw: Mapping[str, Any]) -> CeleryConfig:
         with_beat=_bool(raw, "with_beat", default=False),
         beat_log_level=_str(raw, "beat_log_level", default="info"),
         beat_extra_args=tuple(beat_extra_raw),
+        reload=_bool(raw, "reload", default=True),
     )
 
 

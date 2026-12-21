@@ -23,7 +23,41 @@ Toggle per-run:
 run-site run --no-celery                  # don't start the worker
 run-site run --with-celery-beat           # also start beat
 run-site run --with-celery --no-celery-beat
+run-site run --no-celery-reload           # don't restart the worker on code changes
 ```
+
+### Reload on code changes
+
+runserver reloads itself when you edit code; a Celery worker does not, so
+background jobs would silently keep running the old code. With
+`[celery].reload = true` (the default) run-site polls every `*.py` file under
+the project root — skipping hidden directories (`.git`, `.venv`), virtualenvs,
+`node_modules`, `__pycache__`, `site-packages` and `build`/`dist`/`static`/
+`staticfiles`/`staticroot`/`media`/`htmlcov` — and, once a burst of changes has
+settled (about a second without further changes), restarts the worker and
+beat:
+
+```
+[celery] code changed (app/tasks.py) — restarting the worker
+```
+
+The restart sends SIGTERM (Celery's warm shutdown, which lets the current
+task finish), waits up to 10 s, then SIGKILLs, and starts the process again
+with the same command and environment. Disable with `reload = false` or
+`--no-celery-reload` (force on with `--celery-reload`).
+
+### When the worker exits
+
+The worker and beat are supervised. If one exits on its own — a crash, the
+OOM killer, a `kill <pid>` to restart it by hand — run-site starts it again
+after a short backoff (1 s, doubling up to 30 s) and **the rest of the stack
+stays up**: the web process keeps serving and the PostgreSQL/Redis containers
+(and their data) are untouched. After 5 exits in a row, each within 10 s of
+starting, run-site stops retrying and says so; save a `.py` file (with reload
+on) or restart run-site to start it again. Ctrl+C still stops everything.
+
+The web process is not supervised: when runserver exits, the session ends as
+before.
 
 `worker_pool = "solo"` is the default for a reason: macOS's `fork()` plus
 psycopg/numpy/lxml is a long-running source of mysterious worker silently

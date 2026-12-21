@@ -1,4 +1,4 @@
-"""Watch Django migration files and re-run ``migrate`` when they change.
+"""Watch project files and fire a callback when they change.
 
 runserver's autoreloader restarts the web process on code changes, but the
 database schema stays wherever the startup ``migrate`` left it — a ``git
@@ -6,6 +6,10 @@ pull``, branch switch or ``makemigrations`` that brings new migrations leaves
 the running site on a stale schema. :class:`MigrationWatcher` polls
 ``*/migrations/*.py`` under the project root (stdlib only, no Django import)
 and fires a callback once a burst of changes has settled.
+
+The Celery worker has no autoreloader at all, so :class:`SourceWatcher` polls
+every project ``*.py`` file the same way and lets run-site restart the worker
+when the code it imported has changed.
 """
 
 from __future__ import annotations
@@ -24,6 +28,13 @@ logger = logging.getLogger(__name__)
 # every poll is the expensive part.
 _PRUNED_DIRS = frozenset({"node_modules", "__pycache__", "site-packages"})
 
+# On top of :data:`_PRUNED_DIRS`, the source watcher skips build output and
+# collected static/media trees: they may hold copied ``.py`` files (sdist /
+# wheel builds) whose churn says nothing about the code the worker runs.
+_SOURCE_PRUNED_DIRS = _PRUNED_DIRS | frozenset(
+    {"build", "dist", "htmlcov", "media", "static", "staticfiles", "staticroot"}
+)
+
 # Relative POSIX path → (mtime_ns, size).
 Snapshot = dict[str, tuple[int, int]]
 
@@ -31,14 +42,26 @@ Snapshot = dict[str, tuple[int, int]]
 def snapshot_migrations(root: Path) -> Snapshot:
     """Fingerprint every ``<app>/migrations/*.py`` file under *root*."""
 
+    return _snapshot(root, pruned=_PRUNED_DIRS, migrations_only=True)
+
+
+def snapshot_python_sources(root: Path) -> Snapshot:
+    """Fingerprint every project ``*.py`` file under *root* — skipping
+    virtualenvs, hidden dirs (``.git``, ``.venv``), ``node_modules``,
+    ``__pycache__`` and static/build output."""
+
+    return _snapshot(root, pruned=_SOURCE_PRUNED_DIRS, migrations_only=False)
+
+
+def _snapshot(root: Path, *, pruned: frozenset[str], migrations_only: bool) -> Snapshot:
     root_str = str(root)
     snapshot: Snapshot = {}
     for dirpath, dirnames, filenames in os.walk(root_str, onerror=_log_walk_error):
         if dirpath != root_str and "pyvenv.cfg" in filenames:
             dirnames[:] = []
             continue
-        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in _PRUNED_DIRS]
-        if os.path.basename(dirpath) != "migrations":
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in pruned]
+        if migrations_only and os.path.basename(dirpath) != "migrations":
             continue
         for name in filenames:
             if not name.endswith(".py"):
@@ -57,7 +80,7 @@ def snapshot_migrations(root: Path) -> Snapshot:
 
 
 def _log_walk_error(exc: OSError) -> None:
-    logger.debug("migration watcher cannot scan %s: %s", exc.filename, exc)
+    logger.debug("file watcher cannot scan %s: %s", exc.filename, exc)
 
 
 def changed_paths(old: Snapshot, new: Snapshot) -> list[str]:
@@ -71,11 +94,16 @@ class MigrationWatcher:
     """Poll migration files in a background thread and call *on_change* with
     the changed paths once they have stopped changing for *settle* seconds.
 
+    Subclasses pick the files through :meth:`snapshot` (see
+    :class:`SourceWatcher`).
+
     The baseline snapshot is taken at construction, so changes landing
     between construction and :meth:`start` still fire. The callback runs on
     the watcher thread, so runs never overlap; changes made while it runs
     are picked up by the next poll.
     """
+
+    thread_name = "migration-watcher"
 
     def __init__(
         self,
@@ -91,10 +119,14 @@ class MigrationWatcher:
         self._settle = settle
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._baseline = snapshot_migrations(root)
+        self._baseline = self.snapshot(root)
+
+    @staticmethod
+    def snapshot(root: Path) -> Snapshot:
+        return snapshot_migrations(root)
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="migration-watcher", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=self.thread_name, daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float | None = None) -> None:
@@ -106,7 +138,7 @@ class MigrationWatcher:
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
-            current = snapshot_migrations(self._root)
+            current = self.snapshot(self._root)
             if current == self._baseline:
                 continue
             settled = self._wait_until_settled(current)
@@ -119,15 +151,26 @@ class MigrationWatcher:
             try:
                 self._on_change(changed)
             except Exception:
-                logger.exception("migration watcher callback failed; still watching")
+                logger.exception("%s callback failed; still watching", self.thread_name)
 
     def _wait_until_settled(self, current: Snapshot) -> Snapshot | None:
         """Re-snapshot every *settle* seconds until two in a row match (so a
         checkout touching many files triggers one run). None if stopped."""
 
         while not self._stop.wait(self._settle):
-            latest = snapshot_migrations(self._root)
+            latest = self.snapshot(self._root)
             if latest == current:
                 return latest
             current = latest
         return None
+
+
+class SourceWatcher(MigrationWatcher):
+    """Like :class:`MigrationWatcher`, but over every project ``*.py`` file
+    (see :func:`snapshot_python_sources`) — drives the Celery worker reload."""
+
+    thread_name = "source-watcher"
+
+    @staticmethod
+    def snapshot(root: Path) -> Snapshot:
+        return snapshot_python_sources(root)

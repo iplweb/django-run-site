@@ -5,7 +5,10 @@ Three flavors of subprocess work here:
 - :func:`run_oneshot` — fire-and-wait (migrate, superuser setup, hooks).
   Stdout/stderr is captured or streamed to a multiplexer.
 - :class:`ManagedProcess` — long-lived (runserver, celery, extras), tied
-  to a multiplexer stream and terminated by :class:`ProcessGroup`.
+  to a multiplexer stream and terminated by :class:`ProcessGroup`. A process
+  spawned with a :class:`RestartPolicy` (the Celery worker) is *supervised*:
+  its exit is restarted instead of ending the session, and
+  :meth:`ProcessGroup.restart` restarts it on demand (code reload).
 - :func:`wait_for_http` — readiness probe.
 """
 
@@ -130,6 +133,23 @@ def _run_oneshot_streamed(
     return ProcessResult(returncode=proc.returncode, stdout="", stderr="", duration=duration)
 
 
+@dataclass(frozen=True)
+class RestartPolicy:
+    """How a supervised process is brought back after it exits on its own.
+
+    The first respawn waits *backoff* seconds, each further quick exit doubles
+    that (capped at *max_backoff*). An exit within *quick_exit_seconds* of the
+    start counts as a quick one; *max_quick_exits* of them in a row mean the
+    process is crash-looping, and supervision gives up — leaving the rest of
+    the stack running.
+    """
+
+    backoff: float = 1.0
+    max_backoff: float = 30.0
+    quick_exit_seconds: float = 10.0
+    max_quick_exits: int = 5
+
+
 @dataclass
 class ManagedProcess:
     """A long-lived subprocess plumbed into the log multiplexer."""
@@ -144,8 +164,29 @@ class ManagedProcess:
     # Set by the process's watch thread once it has been reaped. This is the
     # single source of truth for "has this process exited?" — terminate_all
     # waits on it instead of calling Popen.wait itself, so the two never race
-    # on the same child.
+    # on the same child. For a supervised process it means "supervision has
+    # ended and no child is left" (stopped, or gave up after a crash loop).
     exited: threading.Event = field(default_factory=threading.Event)
+    restart_policy: RestartPolicy | None = None
+    # How many times the supervisor has started a fresh child.
+    restarts: int = 0
+    # True once supervision gave up on a crash-looping process.
+    gave_up: bool = False
+    # Per-child bookkeeping for supervised processes (replaced on each start).
+    child_exited: threading.Event = field(default_factory=threading.Event)
+    started_at: float = 0.0
+    # Set by ProcessGroup.restart(): the next exit is a requested restart.
+    restart_requested: threading.Event = field(default_factory=threading.Event)
+    # Cuts a supervisor's backoff sleep short (restart or shutdown).
+    wakeup: threading.Event = field(default_factory=threading.Event)
+    # Bumped whenever a supervisor thread starts, so a finished supervisor
+    # can tell it was superseded (restart() revived the process) and must not
+    # touch the new child's events.
+    supervisor_generation: int = 0
+
+    @property
+    def supervised(self) -> bool:
+        return self.restart_policy is not None
 
     def is_running(self) -> bool:
         return self.popen is not None and self.popen.poll() is None
@@ -159,9 +200,17 @@ class ProcessGroup:
     requested; use :meth:`request_shutdown` (Ctrl+C) to unblock it and
     :meth:`terminate_all` to fan out SIGTERM (then SIGKILL after a grace
     period, or immediately on a forced shutdown).
+
+    Processes spawned with ``restart=RestartPolicy(...)`` never wake
+    :meth:`wait_any`: when one exits on its own it is restarted (with
+    backoff), so a dying Celery worker cannot tear down the web process and
+    the containers holding the database.
     """
 
     GRACE_SECONDS = 5.0
+    # SIGTERM → SIGKILL window for :meth:`restart`. Longer than the shutdown
+    # grace: a Celery worker finishes its current task on a warm shutdown.
+    RESTART_GRACE_SECONDS = 10.0
     # Hard cap on the SIGKILL escalation for a single process. ``os.killpg``
     # can transiently fail (see :meth:`_force_kill`); we retry within this
     # window and then give up so Ctrl+C always returns instead of hanging.
@@ -177,6 +226,11 @@ class ProcessGroup:
         # ("the user is impatient") forces an immediate SIGKILL.
         self._shutdown_requested = threading.Event()
         self._force = threading.Event()
+        # Set by terminate_all: supervised processes must not be restarted
+        # any more. Checked and set under _lock together with child starts,
+        # so a supervisor can never start a child terminate_all won't see.
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()
 
     def spawn(
         self,
@@ -186,6 +240,7 @@ class ProcessGroup:
         cwd: Path,
         env: Mapping[str, str],
         color: str,
+        restart: RestartPolicy | None = None,
     ) -> ManagedProcess:
         proc = ManagedProcess(
             name=name,
@@ -193,11 +248,31 @@ class ProcessGroup:
             cwd=cwd,
             env=dict(env),
             color=color,
+            restart_policy=restart,
         )
+        self._start_child(proc)
+        self._procs.append(proc)
+        if proc.supervised:
+            self._start_supervisor(proc)
+        else:
+            threading.Thread(target=self._watch_one, args=(proc,), daemon=True).start()
+        return proc
+
+    def _start_supervisor(self, proc: ManagedProcess) -> None:
+        proc.supervisor_generation += 1
+        threading.Thread(
+            target=self._supervise, args=(proc, proc.supervisor_generation), daemon=True
+        ).start()
+
+    def _start_child(self, proc: ManagedProcess) -> None:
+        """Start (or re-start) *proc*'s subprocess with its stored argv/env."""
+
+        proc.child_exited = threading.Event()
+        proc.started_at = time.monotonic()
         proc.popen = subprocess.Popen(
-            list(argv),
-            cwd=str(cwd),
-            env=dict(env),
+            list(proc.argv),
+            cwd=str(proc.cwd),
+            env=dict(proc.env),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             # Default buffering: the pipe is binary (the mux does its own
@@ -207,12 +282,9 @@ class ProcessGroup:
             bufsize=-1,
             preexec_fn=os.setsid if sys.platform != "win32" else None,
         )
-        spec = self._mux.stream(name, color)
+        spec = self._mux.stream(proc.name, proc.color)
         if proc.popen.stdout is not None:
             self._mux.attach(spec, proc.popen.stdout)
-        self._procs.append(proc)
-        threading.Thread(target=self._watch_one, args=(proc,), daemon=True).start()
-        return proc
 
     def _watch_one(self, proc: ManagedProcess) -> None:
         try:
@@ -224,6 +296,126 @@ class ProcessGroup:
             # touching Popen.wait itself.
             proc.exited.set()
             self._wake.set()
+
+    def _supervise(self, proc: ManagedProcess, generation: int) -> None:
+        """Watch thread of a supervised process: reap each child and start a
+        new one, until shutdown or a crash loop. Never wakes :meth:`wait_any`.
+
+        Like :meth:`_watch_one`, this is the only caller of ``Popen.wait`` for
+        the process.
+        """
+
+        policy = proc.restart_policy
+        assert policy is not None
+        quick_exits = 0
+        try:
+            while True:
+                popen = proc.popen
+                if popen is None:
+                    return
+                proc.returncode = popen.wait()
+                proc.child_exited.set()
+                if self._stopping.is_set():
+                    return
+                proc.wakeup.clear()
+                if proc.restart_requested.is_set():
+                    # Requested by restart() (code reload): start again now.
+                    quick_exits = 0
+                    delay = 0.0
+                else:
+                    ran_for = time.monotonic() - proc.started_at
+                    quick_exits = quick_exits + 1 if ran_for < policy.quick_exit_seconds else 1
+                    if quick_exits >= policy.max_quick_exits and self._give_up(proc, quick_exits):
+                        return
+                    delay = min(policy.backoff * 2 ** (quick_exits - 1), policy.max_backoff)
+                    self._mux.write(
+                        "run-site",
+                        "yellow",
+                        f"[run-site] {proc.name} exited (code {proc.returncode}) — "
+                        f"restarting it in {delay:g}s; the rest of the stack stays up",
+                    )
+                    # Sleep out the backoff, cut short by restart() / shutdown.
+                    proc.wakeup.wait(timeout=delay)
+                with self._lock:
+                    if self._stopping.is_set():
+                        return
+                    proc.restart_requested.clear()
+                    try:
+                        self._start_child(proc)
+                    except OSError as exc:
+                        proc.gave_up = True
+                        self._mux.write(
+                            "run-site",
+                            "yellow",
+                            f"[run-site] could not restart {proc.name}: {exc}",
+                        )
+                        return
+                    proc.restarts += 1
+        finally:
+            with self._lock:
+                if proc.supervisor_generation == generation:
+                    proc.child_exited.set()
+                    proc.exited.set()
+
+    def _give_up(self, proc: ManagedProcess, quick_exits: int) -> bool:
+        """End supervision of a crash-looping process. Returns False (keep
+        going) if a restart was requested meanwhile — decided under the lock,
+        so :meth:`restart` either sees ``exited`` or is seen here."""
+
+        with self._lock:
+            if proc.restart_requested.is_set() or self._stopping.is_set():
+                return self._stopping.is_set()
+            proc.gave_up = True
+            proc.exited.set()
+        self._mux.write(
+            "run-site",
+            "yellow",
+            f"[run-site] {proc.name} exited {quick_exits} times in a row "
+            f"(last exit code {proc.returncode}) — giving up on restarting it. "
+            "The web process and the database keep running; fix the problem and "
+            "save a .py file (with reload on) or restart run-site to start it again.",
+        )
+        return True
+
+    def restart(self, proc: ManagedProcess) -> None:
+        """Restart a supervised process on demand (code reload): SIGTERM its
+        group, wait :attr:`RESTART_GRACE_SECONDS`, SIGKILL if still alive; the
+        supervisor then starts it again with the same argv/env. A process
+        whose supervision gave up (crash loop) is started afresh. No-op
+        during shutdown. Blocks until the old child is gone.
+        """
+
+        if not proc.supervised:
+            raise ValueError(f"{proc.name} is not a supervised process")
+        with self._lock:
+            if self._stopping.is_set():
+                return
+            if proc.exited.is_set():
+                # Supervision ended (gave up): start a fresh child + supervisor.
+                proc.gave_up = False
+                proc.exited.clear()
+                proc.restart_requested.clear()
+                try:
+                    self._start_child(proc)
+                except OSError as exc:
+                    proc.gave_up = True
+                    proc.exited.set()
+                    self._mux.write(
+                        "run-site", "yellow", f"[run-site] could not restart {proc.name}: {exc}"
+                    )
+                    return
+                proc.restarts += 1
+                self._start_supervisor(proc)
+                return
+            child_exited = proc.child_exited
+            proc.restart_requested.set()
+            proc.wakeup.set()
+            if child_exited.is_set():
+                # Between children (backoff sleep): the wakeup starts it now.
+                return
+            self._signal(proc, signal.SIGTERM)
+        if not child_exited.wait(timeout=self.RESTART_GRACE_SECONDS):
+            self._force_kill(proc, done=child_exited)
 
     def all(self) -> list[ManagedProcess]:
         return list(self._procs)
@@ -252,12 +444,13 @@ class ProcessGroup:
         """Block until a managed process exits or shutdown is requested.
 
         Returns the first exited process, or None if it was a shutdown
-        request (or nothing has exited yet) that woke us.
+        request (or nothing has exited yet) that woke us. Supervised
+        processes never end the wait — their exits are restarted instead.
         """
 
         self._wake.wait()
         for proc in self._procs:
-            if proc.exited.is_set():
+            if not proc.supervised and proc.exited.is_set():
                 return proc
         return None
 
@@ -272,8 +465,12 @@ class ProcessGroup:
         indefinitely on a child whose group-kill fails to land.
         """
 
-        for proc in self._procs:
-            self._signal(proc, signal.SIGTERM)
+        with self._lock:
+            self._stopping.set()
+            for proc in self._procs:
+                # Wake supervisors sleeping out a restart backoff.
+                proc.wakeup.set()
+                self._signal(proc, signal.SIGTERM)
         deadline = time.monotonic() + (0.0 if self._force.is_set() else self.GRACE_SECONDS)
         for proc in self._procs:
             if proc.popen is None:
@@ -288,7 +485,7 @@ class ProcessGroup:
             if not proc.exited.is_set():
                 self._force_kill(proc)
 
-    def _force_kill(self, proc: ManagedProcess) -> None:
+    def _force_kill(self, proc: ManagedProcess, done: threading.Event | None = None) -> None:
         """SIGKILL *proc*'s group, **retrying** until it is reaped or the
         :attr:`KILL_SECONDS` deadline passes, then falling back to signalling
         the pid directly.
@@ -304,21 +501,26 @@ class ProcessGroup:
         ``os.kill`` fallback and the hard deadline guarantee this returns even
         if the group can never be signalled — a leaked child is far better
         than a run-site that never exits.
+
+        *done* is the event that means "the child is gone" — ``proc.exited``
+        by default, the current child's ``child_exited`` for a restart.
         """
 
+        if done is None:
+            done = proc.exited
         deadline = time.monotonic() + self.KILL_SECONDS
-        while not proc.exited.is_set():
+        while not done.is_set():
             self._signal(proc, signal.SIGKILL)
-            if proc.exited.wait(timeout=0.1):
+            if done.wait(timeout=0.1):
                 return
             if time.monotonic() >= deadline:
                 break
-        if proc.exited.is_set():
+        if done.is_set():
             return
         # Group kill never landed (persistent EPERM/ESRCH). Signal the tracked
         # leader pid directly as a last resort, then give up so Ctrl+C returns.
         self._kill_pid(proc, signal.SIGKILL)
-        if not proc.exited.wait(timeout=self.KILL_SECONDS):
+        if not done.wait(timeout=self.KILL_SECONDS):
             self._mux.write(
                 "run-site",
                 "yellow",

@@ -116,6 +116,20 @@ def test_django_migrate_on_change_must_be_bool(tmp_path: Path) -> None:
         load_config(config_path=cfg, project_root=tmp_path)
 
 
+def test_celery_reload_defaults_true(tmp_path: Path) -> None:
+    cfg = tmp_path / "runsite.toml"
+    cfg.write_text('project_slug = "x"\n')
+    config = load_config(config_path=cfg, project_root=tmp_path)
+    assert config.celery.reload is True
+
+
+def test_celery_reload_can_be_disabled(tmp_path: Path) -> None:
+    cfg = tmp_path / "runsite.toml"
+    cfg.write_text('project_slug = "x"\n[celery]\nreload = false\n')
+    config = load_config(config_path=cfg, project_root=tmp_path)
+    assert config.celery.reload is False
+
+
 def test_loads_pyproject_section(tmp_path: Path) -> None:
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(
